@@ -12,17 +12,32 @@
 
 namespace vllm {
 
+// The 512-thread kernels are latency bound (one block per row, many rows): keep
+// them at the 6 waves per SIMD (3 blocks per CU) that the original reached, by
+// capping the registers at 80 per thread.
+#ifdef USE_ROCM
+  #define VLLM_TOPK_OCCUPANCY __attribute__((amdgpu_waves_per_eu(6, 8)))
+#else
+  #define VLLM_TOPK_OCCUPANCY
+#endif
+
+// Order-preserving 32-bit key of a score: a smaller key is a larger score.
+// -0.0 and +0.0 are the same score (they tie), so -0.0 maps to the +0.0 key.
+static inline __device__ uint32_t orderedKey(float x) {
+  uint32_t bits = __float_as_uint(x);
+  bits = bits == 0x80000000u ? 0u : bits;
+  return (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
+}
+
 template <int step>
 static inline __device__ uint32_t extractBinIdx(float x) {
   if constexpr (step == 0) {
-    __half hx = __float2half(x);
+    __half hx = __float2half(x == 0.0f ? 0.0f : x);  // -0.0 ties with +0.0
     uint16_t bits = __half_as_ushort(hx);
     bits = (bits & 0x8000) ? bits : ~bits & 0x7fff;
     return bits >> 5;
   } else {
-    uint32_t bits = __float_as_uint(x);
-    bits = (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
-
+    uint32_t bits = orderedKey(x);
     if constexpr (step == 1) {
       return bits >> 21;
     } else if constexpr (step == 2) {
@@ -38,9 +53,7 @@ static inline __device__ bool isPartialMatch(float x, uint32_t pattern) {
   if constexpr (shift == 0) {
     return true;
   }
-  uint32_t bits = __float_as_uint(x);
-  bits = (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
-  return (bits ^ pattern) >> shift == 0;
+  return (orderedKey(x) ^ pattern) >> shift == 0;
 }
 
 /**
@@ -115,19 +128,41 @@ __device__ void vectorized_process(size_t thread_rank, size_t num_threads,
   }
 }
 
+// How the positions of the selected elements are collected before they are put
+// in ascending order.
+constexpr int kCollectList = 1;    // a list, put in order window by window
+constexpr int kCollectBitmap = 2;  // a bitmap over the row
+
+// One histogram pass of the radix select, followed (when the threshold bin is
+// small enough) by one pass over the row that collects what the selection
+// needs. Nothing here depends on the order in which threads arrive at an
+// atomic: histogram counts are order independent, and the lists that are
+// filled in arrival order are only used as sets (they are put in order by
+// position before anything is emitted).
+//
+// On return, smemFoundTopKValues[0] holds the number of elements that are
+// strictly better than the threshold bin, provided the pass is conclusive
+// (the threshold bin fits the final items, or step >= 1).
+//
+// If the threshold bin fits, the pass gathers its elements as (key, position)
+// pairs, and, depending on `collectMode`, records the positions of the
+// elements better than the bin in the list `smemOutput` (counted in
+// *smemListCount) or in the bitmap (the histogram's shared memory, which
+// is free by then).
 template <int step, int kNumThreadsPerBlock, int kNumBins, int kNumFinalItems,
-          bool multipleBlocksPerRow, bool mergeBlocks,
-          bool useTopK512Optimization, typename SmemFinalType,
-          typename SmemOutputType>
+          bool useTopK512Optimization, typename SmemHistoType,
+          typename SmemItemsType>
 __device__ bool processHistogramStep(
-    const int* indices, const float* logits, int rowEnd, uint32_t& logitPattern,
-    int& thresholdBinIdx, SmemOutputType& smemOutput, int* smemThresholdBinIdx,
-    int* smemFinalDstIdx, int* smemFinalBinSize, int* smemFoundTopKValues,
-    SmemFinalType& smemFinal, int stride1, int rowStart, int topK) {
+    const float* logits, const int* indices, bool mergeBlocks, int rowEnd,
+    uint32_t& logitPattern, int& thresholdBinIdx, int* smemThresholdBinIdx,
+    int* smemThresholdPrefix, int* smemFinalDstIdx, int* smemFinalBinSize,
+    int* smemFoundTopKValues, SmemHistoType& smemHisto,
+    SmemItemsType& smemItems, int* smemOutput, int* smemListCount,
+    int collectMode, int stride1, int rowStart, int topK) {
   // Clear the histogram.
 #pragma unroll
   for (int idx = threadIdx.x; idx < kNumBins; idx += kNumThreadsPerBlock) {
-    smemFinal.histo.data[idx] = 0;
+    smemHisto.histo.data[idx] = 0;
   }
 
   // Make sure the histogram is ready.
@@ -150,7 +185,7 @@ __device__ bool processHistogramStep(
       if (useTopK512Optimization && __float_as_uint(logit) == 0xff800000u) {
         ++negativeInfinityCount;
       } else {
-        atomicAdd(&smemFinal.histo.data[binIdx], 1);
+        atomicAdd(&smemHisto.histo.data[binIdx], 1);
       }
     }
   };
@@ -169,20 +204,20 @@ __device__ bool processHistogramStep(
   if constexpr (useTopK512Optimization) {
     if (negativeInfinityCount > 0) {
       const auto bin = extractBinIdx<step>(-INFINITY);
-      atomicAdd(&smemFinal.histo.data[bin], negativeInfinityCount);
+      atomicAdd(&smemHisto.histo.data[bin], negativeInfinityCount);
     }
   }
   // Make sure the histogram is ready.
   __syncthreads();
 
-  // Reads the value of the starting position in the smemOutput array
+  // Reads the number of elements already known to be in the top-k
   int lastValue = smemFoundTopKValues[0];
 
   for (int round = 0; round < kNumBins / kNumThreadsPerBlock; round++) {
     // Read the values from SMEM.
     int idx = threadIdx.x + kNumThreadsPerBlock * round;
     int binCount{0};
-    binCount = smemFinal.histo.data[idx];
+    binCount = smemHisto.histo.data[idx];
 
     // Make sure each thread has read its value.
     __syncthreads();
@@ -190,12 +225,12 @@ __device__ bool processHistogramStep(
     // Compute the prefix sum.
     int prefixSum{0}, totalSum{0};
     using Scan = cub::BlockScan<int, kNumThreadsPerBlock>;
-    Scan(smemFinal.histo.scan).ExclusiveSum(binCount, prefixSum, totalSum);
+    Scan(smemHisto.histo.scan).ExclusiveSum(binCount, prefixSum, totalSum);
 
     // Update the histogram with the prefix sums.
     prefixSum += lastValue;
     totalSum += lastValue;
-    smemFinal.histo.data[idx] = prefixSum;
+    smemHisto.histo.data[idx] = prefixSum;
 
     // Make sure the data is in shared memory.
     __syncthreads();
@@ -205,10 +240,11 @@ __device__ bool processHistogramStep(
     if (prefixSum < topK) {
       int nextPrefixSum = threadIdx.x == kNumThreadsPerBlock - 1
                               ? totalSum
-                              : smemFinal.histo.data[idx + 1];
+                              : smemHisto.histo.data[idx + 1];
 
       if (nextPrefixSum >= topK) {
         smemThresholdBinIdx[0] = idx;
+        smemThresholdPrefix[0] = prefixSum;
         smemFinalBinSize[0] = nextPrefixSum - prefixSum;
         foundThreshold = true;
       }
@@ -223,6 +259,17 @@ __device__ bool processHistogramStep(
     lastValue = totalSum;
   }
 
+  // Every thread is past the last read of the histogram: it can be reused as
+  // the (cleared) bitmap. The barrier below publishes it.
+  uint32_t* smemBitmap = reinterpret_cast<uint32_t*>(smemHisto.histo.data);
+  if (collectMode == kCollectBitmap) {
+    static_assert(kNumBins == 2048);
+    for (int w = threadIdx.x; w < ((rowEnd - rowStart + 31) >> 5);
+         w += kNumThreadsPerBlock) {
+      smemBitmap[w] = 0;
+    }
+  }
+
   // Make sure the data is in shared memory.
   __syncthreads();
 
@@ -235,79 +282,88 @@ __device__ bool processHistogramStep(
         isPartialMatch<patternShift>(-INFINITY, logitPattern) &&
         thresholdBinIdx == extractBinIdx<step>(-INFINITY));
 
-  auto processBins = [&](float logit, int idx) {
-    if (isPartialMatch<patternShift>(logit, logitPattern)) {
-      uint32_t binIdx = extractBinIdx<step>(logit);
-      // Only write elements with binIdx < thresholdBinIdx when:
-      // 1. This is step 0 and the threshold bin is small enough (no step 1)
-      // 2. This is step >= 1 (where pattern matching filters correctly)
-      // This prevents duplicates when step 0 and step 1 both run.
-      bool shouldWriteDirectly = (step == 0 && finalBinFits) || (step >= 1);
-      if (binIdx < thresholdBinIdx && shouldWriteDirectly) {
-        // The element is part of the top-k selection
-        int dstIdx = atomicAdd(&smemFoundTopKValues[0], 1);
+  // Step 0 bins the half-precision value: when its threshold bin does not fit,
+  // step 1 restarts on the full row and nothing found here counts.
+  if (threadIdx.x == 0 && (finalBinFits || step >= 1)) {
+    smemFoundTopKValues[0] = smemThresholdPrefix[0];
+  }
 
-        if constexpr (mergeBlocks) {
-          smemOutput[dstIdx] = indices[idx];
-        } else if constexpr (multipleBlocksPerRow) {
-          smemOutput[dstIdx] = idx + rowStart;
-          reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
-        } else {
-          smemOutput[dstIdx] = idx;
-        }
+  if (finalBinFits) {
+    // Elements are "better than the bin" or "in the bin" by comparing the
+    // key's bits above the bin's lowest bit with the threshold's.
+    constexpr int kBinShift = step == 1 ? 21 : step == 2 ? 10 : 0;
+    [[maybe_unused]] const uint32_t binPrefix =
+        (logitPattern >> kBinShift) | static_cast<uint32_t>(thresholdBinIdx);
+    auto classify = [&](float logit, int pos) {
+      uint32_t key = orderedKey(logit);
+      bool better, inBin;
+      if constexpr (step == 0) {
+        uint32_t bin = extractBinIdx<0>(logit);
+        better = bin < static_cast<uint32_t>(thresholdBinIdx);
+        inBin = bin == static_cast<uint32_t>(thresholdBinIdx);
+      } else {
+        uint32_t prefix = key >> kBinShift;
+        better = prefix < binPrefix;
+        inBin = prefix == binPrefix;
       }
-      if constexpr (step < 3) {
-        // Only fill the final items for sorting if the threshold bin fits
-        if (binIdx == thresholdBinIdx && finalBinFits) {
-          int dstIdx = atomicAdd(&smemFinalDstIdx[0], 1);
-          smemFinal.items.logits[dstIdx] = logit;
-          if constexpr (mergeBlocks) {
-            smemFinal.items.indices[dstIdx] = indices[idx];
-          } else if constexpr (multipleBlocksPerRow) {
-            smemFinal.items.indices[dstIdx] = idx + rowStart;
-          } else {
-            smemFinal.items.indices[dstIdx] = idx;
-          }
+      if (!better && !inBin) return;
+      // Padding of a split block's candidate list is not an element.
+      if (mergeBlocks && indices[pos] < 0) return;
+      if (better) {
+        if (collectMode == kCollectBitmap) {
+          atomicOr(&smemBitmap[pos >> 5], 1u << (pos & 31));
+        } else if (collectMode == kCollectList) {
+          const int listIdx = atomicAdd(smemListCount, 1);
+          if (listIdx < topK) smemOutput[listIdx] = pos;
         }
       } else {
-        if (binIdx == thresholdBinIdx) {
-          // The elements in the threshold bin share the same 32 bits at step 3
-          int dstIdx = atomicAdd(&smemFinal.histo.data[binIdx], 1);
-          if (dstIdx < topK) {
-            if constexpr (mergeBlocks) {
-              smemOutput[dstIdx] = indices[idx];
-            } else if constexpr (multipleBlocksPerRow) {
-              smemOutput[dstIdx] = idx + rowStart;
-              reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
-            } else {
-              smemOutput[dstIdx] = idx;
-            }
-          }
+        // Ordered like the elements: better score first, then lower position.
+        const int dstIdx = atomicAdd(&smemFinalDstIdx[0], 1);
+        if (dstIdx < kNumFinalItems) {
+          smemItems.items[dstIdx] =
+              (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(pos);
         }
       }
-    }
-  };
-
-  if (stride1 == 1) {
-    vectorized_process(threadIdx.x, kNumThreadsPerBlock, logits + rowStart,
-                       rowEnd - rowStart, processBins);
-  } else {
-    for (int idx = rowStart + threadIdx.x; idx < rowEnd;
-         idx += kNumThreadsPerBlock) {
-      float logit = logits[idx * stride1];
-      processBins(logit, idx);
+    };
+    if (stride1 == 1) {
+      vectorized_process(threadIdx.x, kNumThreadsPerBlock, logits + rowStart,
+                         rowEnd - rowStart, classify);
+    } else {
+      for (int idx = rowStart + threadIdx.x; idx < rowEnd;
+           idx += kNumThreadsPerBlock) {
+        classify(logits[idx * stride1], idx - rowStart);
+      }
     }
   }
 
-  // Make sure the elements are in shared memory.
+  // Make sure the lists are in shared memory.
   __syncthreads();
 
   // Check if we should continue to next step
   return !finalBinFits;
 }
 
-// Follows half - 11 - 11 - 10 bit iterations
-// Keep the adaptive kernel's device instantiation separate from legacy calls.
+// Selects the top-k elements of a row as a deterministic function of the
+// scores: the k best by (score descending, position ascending), written in
+// ascending position order, padded with -1 (the layout of the shortcut for
+// rows of at most topK elements, so those rows are unchanged).
+//
+// 1. Locate the threshold bin of the k-th best key with the half - 11 - 11 -
+//    10 bit histogram passes. Only histogram counts are used.
+// 2. A pass over the row records the elements better than the bin, and the
+//    (key, position) pairs of the elements in the bin.
+// 3. The elements of the bin are ranked against each other by (key, position):
+//    those ranked below `topK - found` complete the top-k. The positions
+//    break ties, so no choice is left to thread timing.
+// 4. The positions of the selected elements are put in ascending order
+//    through a bitmap: directly for rows of up to kBitmapWords * 32
+//    positions, else one window of that many positions at a time. When more
+//    than kNumFinalItems elements share the k-th key, an ordered compaction
+//    pass over the row finds them instead.
+//
+// In the split decode path each block returns its top-k in ascending position
+// order and the merge sees the blocks concatenated in position order, so the
+// merge breaks ties by the lowest original position as well.
 template <int kNumThreadsPerBlock, int kNumBins, bool useRadixSort,
           bool multipleBlocksPerRow = false, bool mergeBlocks = false,
           bool deviceLengthAware = false, bool useTopK512Optimization = false>
@@ -316,25 +372,25 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
                                      float* outLogits, int stride1, int topK) {
   static_assert(!deviceLengthAware || multipleBlocksPerRow != mergeBlocks);
   static_assert(!useTopK512Optimization || kNumThreadsPerBlock == 1024);
-  // The number of slots for the final pass.
-  static constexpr int kNumFinalItems = useTopK512Optimization ? 1024 : 2048;
-  // The number of elements per thread for the final sort.
-  static constexpr int kNumFinalItemsPerThread =
-      kNumFinalItems / kNumThreadsPerBlock;
-  // The class to sort the elements during the final pass.
-  using FinalSort = cub::BlockRadixSort<float, kNumThreadsPerBlock,
-                                        kNumFinalItemsPerThread, int>;
-  using FinalSortTempStorage =
-      std::conditional_t<useRadixSort, typename FinalSort::TempStorage, int>;
+  // The number of (key, position) pairs the threshold bin may hold.
+  static constexpr int kNumFinalItems = 1024;
+  // The bitmap that puts positions in order covers this many words of 32
+  // positions (it reuses the histogram's shared memory).
+  static constexpr int kBitmapWords = kNumBins;
   // The class to compute the inclusive prefix-sum over the histogram.
   using Scan = cub::BlockScan<int, kNumThreadsPerBlock>;
+  // The class to compute the output positions of the ordered compaction: a
+  // (better, tied) pair of counts packed in 64 bits, better in the upper half.
+  using CompactScan = cub::BlockScan<unsigned long long, kNumThreadsPerBlock>;
+  // Short rows are ordered by one wave.
+  constexpr int kWarpSize = WARP_SIZE;
+  // Elements per thread in one compaction tile (bounded by the mask width).
+  static constexpr int kMaxItemsPerThread = 16;
 
   // The structure to store the final items (for the final pass).
   struct FinalItems {
-    // Shared memory to store the indices for the final pass.
-    int indices[kNumFinalItems];
-    // Shared memory to store the logits for the final pass.
-    float logits[kNumFinalItems];
+    // (key << 32) | position of the elements of the threshold bin.
+    uint64_t items[kNumFinalItems];
   };
 
   struct Histogram {
@@ -342,20 +398,24 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
     int data[kNumBins];
   };
 
-  // Shared memory to compute the block sort.
+  // Shared memory of the histogram passes, the bitmap and the ordered
+  // compaction, which are never live at the same time.
   __shared__ union {
-    FinalItems items;
-    FinalSortTempStorage finalSort;
     Histogram histo;
-  } smemFinal;
+    typename CompactScan::TempStorage compactScan;
+  } smemHisto;
+  // The final items.
+  __shared__ FinalItems smemItems;
 
-  // Shared memory to store the selected indices.
-  // If we are processing using multiple blocks, we need to store the logits and
-  // indices.
+  // Shared memory to store the selected positions (the first topK entries).
   extern __shared__ int32_t smemOutput[];
+  // Bit p is set when position p is selected.
+  uint32_t* smemBitmap = reinterpret_cast<uint32_t*>(smemHisto.histo.data);
 
   // Shared memory to store the threshold bin.
   __shared__ int smemThresholdBinIdx[1];
+  // Number of elements strictly better than the threshold bin.
+  __shared__ int smemThresholdPrefix[1];
   // Shared memory counter to register the candidates for the final phase.
   __shared__ int smemFinalDstIdx[1];
   // Shared memory to determine if the threshold bin fits in the final items.
@@ -363,12 +423,18 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
   // Shared memory to keep track of the top-k values found so far by the
   // previous iterations
   __shared__ int smemFoundTopKValues[1];
+  // Number of selected positions in smemOutput.
+  __shared__ int smemListCount[1];
+  // For the ordered compaction: the k-th best key and the number of elements
+  // equal to it that are part of the top-k.
+  __shared__ uint32_t smemThresholdKey[1];
+  __shared__ int smemNeedTied[1];
 
   // The length of the row.
   int rowLen = rowEnd - rowStart;
 
-  // Shortcut if the length of the row is smaller than Top-K. Indices are not
-  // sorted by their corresponding logit.
+  // Shortcut if the length of the row is smaller than Top-K. The indices are
+  // in ascending order.
   if (rowLen <= topK) {
     for (int rowIt = threadIdx.x; rowIt < rowLen;
          rowIt += kNumThreadsPerBlock) {
@@ -389,159 +455,282 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
 
     return;
   }
+  const bool bitmapped = rowLen <= kBitmapWords * 32;
+  const int collectMode = bitmapped ? kCollectBitmap : kCollectList;
   // Initialize values
   if (threadIdx.x == 0) {
     smemFinalDstIdx[0] = 0;
     smemFoundTopKValues[0] = 0;
+    smemListCount[0] = 0;
+    smemNeedTied[0] = 0;
   }
   __syncthreads();
   int thresholdBinIdx = -1;
   uint32_t logitPattern = 0;
 
+#define VLLM_TOPK_STEP(STEP)                                                   \
+  processHistogramStep<STEP, kNumThreadsPerBlock, kNumBins, kNumFinalItems,    \
+                       useTopK512Optimization>(                                \
+      logits, indices, mergeBlocks, rowEnd, logitPattern, thresholdBinIdx,     \
+      smemThresholdBinIdx, smemThresholdPrefix, smemFinalDstIdx,               \
+      smemFinalBinSize, smemFoundTopKValues, smemHisto, smemItems, smemOutput, \
+      smemListCount, collectMode, stride1, rowStart, topK)
+
   // Step 0: Process first 11 bits of half representation
-  bool continueToNextStep =
-      processHistogramStep<0, kNumThreadsPerBlock, kNumBins, kNumFinalItems,
-                           multipleBlocksPerRow, mergeBlocks,
-                           useTopK512Optimization>(
-          indices, logits, rowEnd, logitPattern, thresholdBinIdx, smemOutput,
-          smemThresholdBinIdx, smemFinalDstIdx, smemFinalBinSize,
-          smemFoundTopKValues, smemFinal, stride1, rowStart, topK);
+  bool binTooLarge = VLLM_TOPK_STEP(0);
+  // Step 1: Process next 11 bits
+  if (binTooLarge) binTooLarge = VLLM_TOPK_STEP(1);
+  // Step 2: Process next 11 bits
+  if (binTooLarge) binTooLarge = VLLM_TOPK_STEP(2);
+  // Step 3: Process last 10 bits. The threshold bin of this step holds
+  // elements with one and the same key.
+  if (binTooLarge) binTooLarge = VLLM_TOPK_STEP(3);
+#undef VLLM_TOPK_STEP
 
-  if (continueToNextStep) {
-    // Step 1: Process next 11 bits
-    continueToNextStep =
-        processHistogramStep<1, kNumThreadsPerBlock, kNumBins, kNumFinalItems,
-                             multipleBlocksPerRow, mergeBlocks,
-                             useTopK512Optimization>(
-            indices, logits, rowEnd, logitPattern, thresholdBinIdx, smemOutput,
-            smemThresholdBinIdx, smemFinalDstIdx, smemFinalBinSize,
-            smemFoundTopKValues, smemFinal, stride1, rowStart, topK);
-  }
-
-  if (continueToNextStep) {
-    // Step 2: Process next 11 bits
-    continueToNextStep =
-        processHistogramStep<2, kNumThreadsPerBlock, kNumBins, kNumFinalItems,
-                             multipleBlocksPerRow, mergeBlocks,
-                             useTopK512Optimization>(
-            indices, logits, rowEnd, logitPattern, thresholdBinIdx, smemOutput,
-            smemThresholdBinIdx, smemFinalDstIdx, smemFinalBinSize,
-            smemFoundTopKValues, smemFinal, stride1, rowStart, topK);
-  }
-
-  if (continueToNextStep) {
-    // Step 3: Process last 10 bits
-    processHistogramStep<3, kNumThreadsPerBlock, kNumBins, kNumFinalItems,
-                         multipleBlocksPerRow, mergeBlocks,
-                         useTopK512Optimization>(
-        indices, logits, rowEnd, logitPattern, thresholdBinIdx, smemOutput,
-        smemThresholdBinIdx, smemFinalDstIdx, smemFinalBinSize,
-        smemFoundTopKValues, smemFinal, stride1, rowStart, topK);
-  }
-
-  if (!continueToNextStep) {
-    // The histogram did not proceed to the final 10 bits, therefore we need to
-    // sort the final items The logits of the elements to be sorted in the final
-    // pass.
-    auto insertionSort = [&]() {
-      // Sorting with insertion sort
-      auto baseIdx = smemFoundTopKValues[0];
-      for (int i = threadIdx.x; i < smemFinalDstIdx[0];
-           i += kNumThreadsPerBlock) {
-        int outIndex = 0;
-        auto logit = smemFinal.items.logits[i];
-        for (int j = 0; j < smemFinalDstIdx[0]; j++) {
-          auto otherLogit = smemFinal.items.logits[j];
-          if (logit < otherLogit || (logit == otherLogit && i < j)) {
-            outIndex++;
-          }
+  if (binTooLarge) {
+    // Step 3's threshold bin holds more than kNumFinalItems elements of one
+    // key: the key is known, the tied elements are picked by the ordered
+    // compaction pass below.
+    if (threadIdx.x == 0) {
+      smemThresholdKey[0] = logitPattern | (thresholdBinIdx & 0x3ff);
+      smemNeedTied[0] = topK - smemFoundTopKValues[0];
+    }
+  } else {
+    // The threshold bin fits: the elements of the top-k that are in it are
+    // those ranked below `rank` among its (key, position) pairs.
+    const int numItems = min(smemFinalDstIdx[0], kNumFinalItems);
+    const int rank = topK - smemFoundTopKValues[0];  // <= numItems
+    // (The ordered compaction needs the k-th key, so it ranks them anyway.)
+    const bool keepAll = numItems <= rank;
+    for (int i = threadIdx.x; i < numItems; i += kNumThreadsPerBlock) {
+      const uint64_t item = smemItems.items[i];
+      int below = 0;
+      if (!keepAll) {
+#pragma unroll 4
+        for (int j = 0; j < numItems; j++) {
+          below += smemItems.items[j] < item;
         }
-        // Store if outIndex is in bounds
-        if (outIndex + baseIdx < topK) {
-          smemOutput[outIndex + baseIdx] = smemFinal.items.indices[i];
-          if constexpr (multipleBlocksPerRow) {
-            reinterpret_cast<float*>(smemOutput + topK)[outIndex + baseIdx] =
-                smemFinal.items.logits[i];
-          }
+      }
+      if (below < rank) {
+        const int pos = static_cast<int>(item & 0xffffffffu);
+        if (collectMode == kCollectBitmap) {
+          atomicOr(&smemBitmap[pos >> 5], 1u << (pos & 31));
+        } else {
+          const int listIdx = atomicAdd(smemListCount, 1);
+          if (listIdx < topK) smemOutput[listIdx] = pos;
         }
+      }
+    }
+  }
+  __syncthreads();
+
+  if (!binTooLarge) {
+    auto emit = [&](int slot, int pos) {
+      if (slot >= topK) return;
+      if constexpr (mergeBlocks) {
+        outIndices[slot] = indices[pos];
+      } else if constexpr (multipleBlocksPerRow) {
+        outIndices[slot] = pos + rowStart;
+        outLogits[slot] =
+            logits[static_cast<int64_t>(rowStart + pos) * stride1];
+      } else {
+        outIndices[slot] = pos;
       }
     };
-    if constexpr (useRadixSort) {
-      if (useTopK512Optimization && smemFinalDstIdx[0] <= 128) {
-        insertionSort();
-      } else {
-        // Sorting with radix sort
-        float finalLogits[kNumFinalItemsPerThread];
-        // The indices of the elements to be sorted in the final pass.
-        int finalIndices[kNumFinalItemsPerThread];
-
-#pragma unroll
-        for (int ii = 0; ii < kNumFinalItemsPerThread; ++ii) {
-          finalLogits[ii] = useTopK512Optimization ? -INFINITY : -FLT_MAX;
-          if constexpr (useTopK512Optimization) finalIndices[ii] = -1;
+    int count;
+    const int numWords = (rowLen + 31) >> 5;
+    if (bitmapped && numWords <= kWarpSize) {
+      // Short rows: one wave, one word per lane, no block-wide barrier.
+      if (threadIdx.x < kWarpSize) {
+        uint32_t bits = threadIdx.x < numWords ? smemBitmap[threadIdx.x] : 0u;
+        // Inclusive scan of the popcounts across the lanes.
+        const int mine = __popc(bits);
+        int inclusive = mine;
+        for (int offset = 1; offset < kWarpSize; offset <<= 1) {
+          const int below =
+              VLLM_SHFL_UP_SYNC_WIDTH(inclusive, offset, kWarpSize);
+          if (static_cast<int>(threadIdx.x) >= offset) inclusive += below;
         }
-
-        // Read the elements from SMEM.
-#pragma unroll
-        for (int ii = 0; ii < kNumFinalItemsPerThread; ++ii) {
-          int srcIdx = ii * kNumThreadsPerBlock + threadIdx.x;
-          if (srcIdx < smemFinalDstIdx[0]) {
-            finalLogits[ii] = smemFinal.items.logits[srcIdx];
-            finalIndices[ii] = smemFinal.items.indices[srcIdx];
-          }
+        int slot = inclusive - mine;
+        const int total =
+            VLLM_SHFL_SYNC_WIDTH(inclusive, kWarpSize - 1, kWarpSize);
+        while (bits) {
+          emit(slot++, (threadIdx.x << 5) + __ffs(bits) - 1);
+          bits &= bits - 1;
         }
-        // Make sure the shared memory has been read.
-        __syncthreads();
-
-        // Sort the elements.
-        FinalSort(smemFinal.finalSort)
-            .SortDescendingBlockedToStriped(finalLogits, finalIndices);
-
-        // Copy the data back to the shared memory storage.
-        int baseIdx = smemFoundTopKValues[0];
-
-#pragma unroll
-        for (int ii = 0; ii < kNumFinalItemsPerThread; ++ii) {
-          int srcIdx = ii * kNumThreadsPerBlock + threadIdx.x;
-          int dstIdx = baseIdx + srcIdx;
-
-          if (dstIdx < topK) {
-            smemOutput[dstIdx] = finalIndices[ii];
-            if constexpr (multipleBlocksPerRow) {
-              reinterpret_cast<float*>(smemOutput + topK)[dstIdx] =
-                  finalLogits[ii];
-            }
+        // Normally exactly topK elements are kept; pad otherwise.
+        for (int i = min(total, topK) + threadIdx.x; i < topK; i += kWarpSize) {
+          outIndices[i] = -1;
+          if constexpr (multipleBlocksPerRow) {
+            outLogits[i] = useTopK512Optimization ? -INFINITY : -FLT_MAX;
           }
         }
       }
-    } else {
-      insertionSort();
+      return;
     }
-    __syncthreads();
+    if (bitmapped) {
+      // The set bits in ascending order: a scan over the popcounts of the
+      // words, each thread owning consecutive words.
+      const int wordsPerThread =
+          (numWords + kNumThreadsPerBlock - 1) / kNumThreadsPerBlock;
+      const int firstWord = threadIdx.x * wordsPerThread;
+      int mine = 0;
+      for (int w = firstWord; w < min(firstWord + wordsPerThread, numWords);
+           w++) {
+        mine += __popc(smemBitmap[w]);
+      }
+      int slot, total;
+      cub::BlockScan<int, kNumThreadsPerBlock>(smemHisto.histo.scan)
+          .ExclusiveSum(mine, slot, total);
+      for (int w = firstWord; w < min(firstWord + wordsPerThread, numWords);
+           w++) {
+        uint32_t bits = smemBitmap[w];
+        while (bits) {
+          emit(slot++, (w << 5) + __ffs(bits) - 1);
+          bits &= bits - 1;
+        }
+      }
+      count = min(total, topK);
+    } else {
+      // The selected positions are in a list, in arrival order. Order them
+      // one window of kBitmapWords * 32 positions at a time.
+      const int listed = min(smemListCount[0], topK);
+      int emitted = 0;
+      for (int base = 0; base < rowLen; base += kBitmapWords * 32) {
+        const int windowWords = min(kBitmapWords, (rowLen - base + 31) >> 5);
+        for (int w = threadIdx.x; w < windowWords; w += kNumThreadsPerBlock) {
+          smemBitmap[w] = 0;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < listed; i += kNumThreadsPerBlock) {
+          const unsigned bit = smemOutput[i] - base;
+          if (bit < kBitmapWords * 32) {
+            atomicOr(&smemBitmap[bit >> 5], 1u << (bit & 31));
+          }
+        }
+        __syncthreads();
+        const int wordsPerThread =
+            (windowWords + kNumThreadsPerBlock - 1) / kNumThreadsPerBlock;
+        const int firstWord = threadIdx.x * wordsPerThread;
+        int mine = 0;
+        for (int w = firstWord;
+             w < min(firstWord + wordsPerThread, windowWords); w++) {
+          mine += __popc(smemBitmap[w]);
+        }
+        int slot, total;
+        cub::BlockScan<int, kNumThreadsPerBlock>(smemHisto.histo.scan)
+            .ExclusiveSum(mine, slot, total);
+        slot += emitted;
+        for (int w = firstWord;
+             w < min(firstWord + wordsPerThread, windowWords); w++) {
+          uint32_t bits = smemBitmap[w];
+          while (bits) {
+            emit(slot++, base + (w << 5) + __ffs(bits) - 1);
+            bits &= bits - 1;
+          }
+        }
+        emitted += total;
+        // The scan storage and the bitmap are reused by the next window.
+        __syncthreads();
+      }
+      count = min(emitted, topK);
+    }
+
+    // Normally exactly topK elements are kept; pad otherwise.
+    for (int i = count + threadIdx.x; i < topK; i += kNumThreadsPerBlock) {
+      outIndices[i] = -1;
+      if constexpr (multipleBlocksPerRow) {
+        outLogits[i] = useTopK512Optimization ? -INFINITY : -FLT_MAX;
+      }
+    }
+    return;
   }
 
-  // Store to global memory.
-  for (int i = threadIdx.x; i < topK; i += kNumThreadsPerBlock) {
-    if constexpr (multipleBlocksPerRow) {
-      outIndices[i] = smemOutput[i];
-      outLogits[i] = reinterpret_cast<float*>(smemOutput + topK)[i];
-    } else {
-      if (stride1 == 1) {
-        // stride1 == 1 will use vectorized_process, which indexes already skip
-        // the rowStart.
-        outIndices[i] = smemOutput[i];
-      } else {
-        outIndices[i] = smemOutput[i] - rowStart;
+  const uint32_t thresholdKey = smemThresholdKey[0];
+  const int needTied = smemNeedTied[0];
+
+  // Ordered compaction. Each thread owns `itemsPerThread` consecutive
+  // positions of a tile, so a block scan over per-thread counts gives every
+  // kept element its output slot.
+  const int itemsPerThread =
+      min(kMaxItemsPerThread,
+          (rowLen + kNumThreadsPerBlock - 1) / kNumThreadsPerBlock);
+  const int tileSize = itemsPerThread * kNumThreadsPerBlock;
+  unsigned long long runningCounts = 0;  // better << 32 | tied, so far
+  for (int tileBase = 0; tileBase < rowLen; tileBase += tileSize) {
+    const int first = tileBase + threadIdx.x * itemsPerThread;
+    uint32_t betterMask = 0, tiedMask = 0;
+    unsigned int numBetter = 0, numTied = 0;
+    for (int j = 0; j < itemsPerThread; j++) {
+      const int pos = first + j;
+      if (pos < rowLen) {
+        // Padding of a split block's candidate list is not an element.
+        if (mergeBlocks && indices[pos] < 0) continue;
+        const uint32_t key =
+            orderedKey(logits[static_cast<int64_t>(rowStart + pos) * stride1]);
+        if (key < thresholdKey) {
+          betterMask |= 1u << j;
+          ++numBetter;
+        } else if (key == thresholdKey) {
+          tiedMask |= 1u << j;
+          ++numTied;
+        }
       }
+    }
+    unsigned long long before, tileCounts;
+    CompactScan(smemHisto.compactScan)
+        .ExclusiveSum(
+            (static_cast<unsigned long long>(numBetter) << 32) | numTied,
+            before, tileCounts);
+    // The scan storage is reused by the next tile.
+    __syncthreads();
+    before += runningCounts;
+    runningCounts += tileCounts;
+    int betterBefore = static_cast<int>(before >> 32);
+    int tiedBefore = static_cast<int>(before & 0xffffffffu);
+    for (int j = 0; j < itemsPerThread; j++) {
+      const bool isBetter = (betterMask >> j) & 1u;
+      const bool isTied = (tiedMask >> j) & 1u;
+      if (!isBetter && !isTied) continue;
+      // The kept elements before this one: all the better ones and the first
+      // `needTied` tied ones.
+      if (isBetter || tiedBefore < needTied) {
+        const int slot = betterBefore + min(tiedBefore, needTied);
+        if (slot < topK) {
+          const int pos = first + j;
+          if constexpr (mergeBlocks) {
+            outIndices[slot] = indices[pos];
+          } else if constexpr (multipleBlocksPerRow) {
+            outIndices[slot] = pos + rowStart;
+            outLogits[slot] =
+                logits[static_cast<int64_t>(rowStart + pos) * stride1];
+          } else {
+            outIndices[slot] = pos;
+          }
+        }
+      }
+      betterBefore += isBetter;
+      tiedBefore += isTied;
+    }
+  }
+
+  // Normally exactly topK elements are kept; pad otherwise.
+  const int numKept = min(
+      topK, static_cast<int>(runningCounts >> 32) +
+                min(static_cast<int>(runningCounts & 0xffffffffu), needTied));
+  for (int i = numKept + threadIdx.x; i < topK; i += kNumThreadsPerBlock) {
+    outIndices[i] = -1;
+    if constexpr (multipleBlocksPerRow) {
+      outLogits[i] = useTopK512Optimization ? -INFINITY : -FLT_MAX;
     }
   }
 }
 
 template <int kNumThreadsPerBlock, bool useRadixSort>
-static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowPrefill(
-    const float* logits, const int* rowStarts, const int* rowEnds,
-    int* outIndices, int stride0, int stride1, const int topK,
-    const int offsetIndex) {
+static __global__ __launch_bounds__(kNumThreadsPerBlock) VLLM_TOPK_OCCUPANCY
+    void topKPerRowPrefill(const float* logits, const int* rowStarts,
+                           const int* rowEnds, int* outIndices, int stride0,
+                           int stride1, const int topK, const int offsetIndex) {
   // The number of bins in the histogram.
   static constexpr int kNumBins = 2048;
 
@@ -562,11 +751,14 @@ static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowPrefill(
 
 template <int kNumThreadsPerBlock, bool useRadixSort,
           bool multipleBlocksPerRow = false, bool mergeBlocks = false>
-static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode(
-    const float* logits, const int* seqLens, int* outIndices, int stride0,
-    int stride1, const int topK, int next_n, int seqLensIs2D = 0,
-    float* outLogits = nullptr, const int numBlocksToMerge = 0,
-    const int* indices = nullptr, int* rowOutIndices = nullptr) {
+static __global__ __launch_bounds__(kNumThreadsPerBlock) VLLM_TOPK_OCCUPANCY
+    void topKPerRowDecode(const float* logits, const int* seqLens,
+                          int* outIndices, int stride0, int stride1,
+                          const int topK, int next_n, int seqLensIs2D = 0,
+                          float* outLogits = nullptr,
+                          const int numBlocksToMerge = 0,
+                          const int* indices = nullptr,
+                          int* rowOutIndices = nullptr) {
   // The number of bins in the histogram.
   static constexpr int kNumBins = 2048;
 
@@ -774,7 +966,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
     constexpr int kNumThreadsPerSplitBlock = 1024;
     if (multipleBlocksPerRowConfig == 1) {
       vllm::topKPerRowDecode512DeviceLengthAware<kNumThreadsPerSplitBlock>
-          <<<numRows, kNumThreadsPerSplitBlock, 2 * topK * sizeof(int32_t),
+          <<<numRows, kNumThreadsPerSplitBlock, topK * sizeof(int32_t),
              stream>>>(logits.const_data_ptr<float>(),
                        seqLens.const_data_ptr<int>(),
                        indices.mutable_data_ptr<int>(), nullptr, nullptr,
@@ -790,7 +982,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
         torch::headeronly::ScalarType::Float, std::nullopt, logits.device());
     vllm::topKPerRowDecode512DeviceLengthAware<kNumThreadsPerSplitBlock>
         <<<dim3(numRows, multipleBlocksPerRowConfig), kNumThreadsPerSplitBlock,
-           2 * topK * sizeof(int32_t), stream>>>(
+           topK * sizeof(int32_t), stream>>>(
             logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
             indices.mutable_data_ptr<int>(),
             outIndicesAux.mutable_data_ptr<int>(),
@@ -846,7 +1038,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
       constexpr int kNumThreadsPerSplitBlock = 1024;
       vllm::topKPerRowDecodeDeviceLengthAware<kNumThreadsPerSplitBlock>
           <<<dim3(numRows, multipleBlocksPerRowConfig),
-             kNumThreadsPerSplitBlock, 2 * topK * sizeof(int32_t), stream>>>(
+             kNumThreadsPerSplitBlock, topK * sizeof(int32_t), stream>>>(
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
               outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
               static_cast<int>(stride1), static_cast<int>(topK),
@@ -892,7 +1084,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
       constexpr int kNumThreadsPerSplitBlock = 1024;
       vllm::topKPerRowDecode<kNumThreadsPerSplitBlock, true, true>
           <<<dim3(numRows, multipleBlocksPerRowConfig),
-             kNumThreadsPerSplitBlock, 2 * topK * sizeof(int32_t), stream>>>(
+             kNumThreadsPerSplitBlock, topK * sizeof(int32_t), stream>>>(
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
               outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
               static_cast<int>(stride1), static_cast<int>(topK),
@@ -902,7 +1094,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
     } else {
       vllm::topKPerRowDecode<kNumThreadsPerBlock, true, true>
           <<<dim3(numRows, multipleBlocksPerRowConfig), kNumThreadsPerBlock,
-             2 * topK * sizeof(int32_t), stream>>>(
+             topK * sizeof(int32_t), stream>>>(
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
               outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
               static_cast<int>(stride1), static_cast<int>(topK),
