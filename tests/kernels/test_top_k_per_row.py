@@ -3436,3 +3436,174 @@ def test_decode_chunk_budget_disabled_fitting_and_invalid():
         _decode_chunk_ranges(32, 1024, -1, 2)
     with pytest.raises(ValueError, match="16 logits rows"):
         _decode_chunk_ranges(32, 1024, 1024, 2)
+
+
+# ---------------------------------------------------------------------------
+# top_k_per_row_{decode,prefill} are deterministic functions of their inputs:
+# the k best by (score descending, position ascending), emitted in ascending
+# position order and padded with -1.
+# ---------------------------------------------------------------------------
+
+
+def _ordered_topk_oracle(
+    logits: torch.Tensor, starts: torch.Tensor, ends: torch.Tensor, top_k: int
+) -> torch.Tensor:
+    """Top-k by (score desc, position asc) of logits[r, starts[r]:ends[r]],
+    positions relative to start, ascending, -1 padded."""
+    rows, cols = logits.shape
+    k = min(top_k, cols)
+    pos = torch.arange(cols, device=logits.device)[None, :]
+    inside = (pos >= starts[:, None]) & (pos < ends[:, None])
+    masked = logits.masked_fill(~inside, float("-inf"))
+    order = torch.sort(masked, dim=-1, descending=True, stable=True).indices[:, :k]
+    lengths = (ends - starts).clamp(min=0)
+    valid = torch.arange(k, device=logits.device)[None, :] < lengths[:, None]
+    selected = torch.where(valid, order - starts[:, None], 2**30).sort(dim=-1).values
+    out = torch.full((rows, top_k), -1, dtype=torch.int32, device=logits.device)
+    out[:, :k] = torch.where(selected == 2**30, -1, selected).to(torch.int32)
+    return out
+
+
+def _tie_heavy_scores(kind: str, rows: int, cols: int) -> torch.Tensor:
+    base = torch.randn(rows, cols, device="cuda")
+    if kind == "distinct":
+        return base
+    if kind == "relu_sum":  # like the sum of ReLU'd head scores: many exact zeros
+        return base.clamp_min(0) + torch.randn(rows, cols, device="cuda").clamp_min(0)
+    if kind == "quantized":
+        return (base * 4).round() / 4
+    if kind == "few_values":
+        return torch.randint(0, 5, (rows, cols), device="cuda").float()
+    if kind == "zeros":
+        return torch.zeros(rows, cols, device="cuda")
+    if kind == "signed_zeros":
+        pick = torch.randint(0, 4, (rows, cols), device="cuda")
+        return torch.where(
+            pick == 0,
+            torch.full_like(base, -0.0),
+            torch.where(pick == 1, torch.zeros_like(base), base.sign()),
+        )
+    raise ValueError(kind)
+
+
+@pytest.mark.parametrize(
+    "cols,top_k",
+    [
+        (700, 512),  # rows around the top-k boundary
+        (2000, 512),  # < 12288 columns
+        (3000, 2048),
+        (16384, 512),  # >= 12288 columns
+        (65536, 512),  # the widest QSA row
+        (70000, 1024),  # beyond the bitmap ordering
+        (70000, 3000),
+        (220000, 512),  # >= 200k columns: split work + merge
+    ],
+)
+@pytest.mark.parametrize(
+    "kind",
+    ["distinct", "relu_sum", "quantized", "few_values", "zeros", "signed_zeros"],
+)
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@torch.inference_mode()
+def test_top_k_per_row_decode_is_deterministic_and_ordered(
+    cols: int, top_k: int, kind: str
+) -> None:
+    set_random_seed(0)
+    rows = 6
+    logits = _tie_heavy_scores(kind, rows, cols)
+    # visible lengths: around top_k, short, mid, full
+    lengths = torch.tensor(
+        [top_k - 1, top_k, top_k + 1, max(top_k + 2, cols // 5), cols // 2, cols],
+        dtype=torch.int32,
+        device="cuda",
+    ).clamp(max=cols)
+    # Columns past a row's length are never read: poison them.
+    past = torch.arange(cols, device="cuda")[None, :] >= lengths[:, None]
+    logits = torch.where(past, torch.full_like(logits, float("nan")), logits)
+
+    def run() -> torch.Tensor:
+        out = torch.full((rows, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.top_k_per_row_decode(
+            logits, 1, lengths, out, rows, logits.stride(0), logits.stride(1), top_k
+        )
+        return out
+
+    expected = _ordered_topk_oracle(
+        logits, torch.zeros_like(lengths).long(), lengths.long(), top_k
+    )
+    first = run()
+    torch.testing.assert_close(first, expected, rtol=0, atol=0)
+    for _ in range(5):
+        assert torch.equal(run(), first), "top_k_per_row_decode is not deterministic"
+
+
+@pytest.mark.parametrize("next_n", [2, 4])
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@torch.inference_mode()
+def test_top_k_per_row_decode_next_n_is_deterministic_and_ordered(next_n: int) -> None:
+    set_random_seed(0)
+    batch, cols, top_k = 5, 30000, 512
+    rows = batch * next_n
+    logits = _tie_heavy_scores("quantized", rows, cols)
+    seq_lens = torch.tensor([700, 1500, 9000, 20000, 30000], dtype=torch.int32)
+    seq_lens = seq_lens.cuda()
+    ends = (
+        seq_lens.long().repeat_interleave(next_n)
+        - next_n
+        + torch.arange(rows, device="cuda") % next_n
+        + 1
+    )
+    past = torch.arange(cols, device="cuda")[None, :] >= ends[:, None]
+    logits = torch.where(past, torch.full_like(logits, float("nan")), logits)
+    expected = _ordered_topk_oracle(logits, torch.zeros_like(ends), ends, top_k)
+
+    def run() -> torch.Tensor:
+        out = torch.full((rows, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.top_k_per_row_decode(
+            logits, next_n, seq_lens, out, rows, logits.stride(0), 1, top_k
+        )
+        return out
+
+    first = run()
+    torch.testing.assert_close(first, expected, rtol=0, atol=0)
+    assert all(torch.equal(run(), first) for _ in range(5))
+
+
+@pytest.mark.parametrize("cols,top_k", [(3000, 512), (20000, 512), (8000, 2048)])
+@pytest.mark.parametrize("kind", ["distinct", "quantized", "zeros"])
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@torch.inference_mode()
+def test_top_k_per_row_prefill_is_deterministic_and_ordered(
+    cols: int, top_k: int, kind: str
+) -> None:
+    set_random_seed(0)
+    rows = 64
+    logits = _tie_heavy_scores(kind, rows, cols)
+    starts = torch.randint(0, cols // 2, (rows,), dtype=torch.int32, device="cuda")
+    ends = (
+        (starts + torch.randint(0, cols // 2 + 1, (rows,), device="cuda"))
+        .clamp(max=cols)
+        .to(torch.int32)
+    )
+    inside = (torch.arange(cols, device="cuda")[None, :] >= starts[:, None]) & (
+        torch.arange(cols, device="cuda")[None, :] < ends[:, None]
+    )
+    logits = torch.where(inside, logits, torch.full_like(logits, float("nan")))
+    expected = _ordered_topk_oracle(logits, starts.long(), ends.long(), top_k)
+
+    def run() -> torch.Tensor:
+        out = torch.full((rows, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.top_k_per_row_prefill(
+            logits, starts, ends, out, rows, logits.stride(0), logits.stride(1), top_k
+        )
+        return out
+
+    first = run()
+    torch.testing.assert_close(first, expected, rtol=0, atol=0)
+    assert all(torch.equal(run(), first) for _ in range(5))
