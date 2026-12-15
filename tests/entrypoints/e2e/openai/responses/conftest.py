@@ -12,6 +12,7 @@ import pytest_asyncio
 
 import vllm.envs as envs
 from tests.utils import RemoteOpenAIServer
+from vllm.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -392,6 +393,10 @@ def default_server_args():
         "hermes",
         "--reasoning-parser",
         "qwen3",
+        # ROCM_ATTN defaults to 16-token KV blocks, so a short prompt repeated
+        # in a module gets a prefix-cache hit that perturbs greedy decoding.
+        # 64 is the block size CUDA CI gets.
+        *(["--block-size", "64"] if current_platform.is_rocm() else []),
     ]
 
 
