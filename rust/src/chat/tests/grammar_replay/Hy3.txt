@@ -167,4 +167,4 @@ sequence
               `</arg_value:opensource>`
               `\n`
       `\n</tool_calls:opensource>`
-    json({ answer: string })
+    json({ answer: string }) max_whitespace=64

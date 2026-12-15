@@ -56,7 +56,7 @@ sequence
       token `<think>`
       tokens excluding [`</think>`]
       token `</think>`
-  json({ answer: string })
+  json({ answer: string }) max_whitespace=64
 
 # auto_schema_content, auto_schema_calls (from_token_zero)
 sequence
@@ -77,4 +77,4 @@ sequence
           `<function=add>`
           qwen_xml({ y: number, x: number, items: string[] })
           `</function>`
-    json({ answer: string })
+    json({ answer: string }) max_whitespace=64

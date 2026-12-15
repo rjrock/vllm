@@ -71,4 +71,4 @@ sequence
             `<|tool_call_argument_begin|>`
             json({ y: number, x: number, items: string[] })
       `<|tool_calls_section_end|>`
-    json({ answer: string })
+    json({ answer: string }) max_whitespace=64

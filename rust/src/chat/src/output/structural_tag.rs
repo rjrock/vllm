@@ -11,9 +11,21 @@ use vllm_engine_core_client::protocol::structured_outputs::{
 use vllm_parser::output_grammar::{BuiltOutputGrammar, GrammarCoverage};
 use vllm_text::TextRequest;
 use xgrammar_structural_tag::StructuralTag;
-use xgrammar_structural_tag::format::{Format, GrammarSyntax, TagFormat};
+use xgrammar_structural_tag::format::{Format, GrammarSyntax, JsonSchemaFormat, TagFormat};
 
 use crate::{Error, Result};
+
+/// Longest whitespace run a JSON answer allows between tokens. Unbounded, a
+/// greedy model that cannot close the object yet, because a required property
+/// is missing, emits whitespace until the context is full.
+const MAX_ANSWER_WHITESPACE_CNT: i32 = 64;
+
+/// A JSON answer under `schema` with whitespace bounded.
+fn json_answer(schema: Value) -> Format {
+    Format::JsonSchema(
+        JsonSchemaFormat::new(schema).with_max_whitespace_cnt(Some(MAX_ANSWER_WHITESPACE_CNT)),
+    )
+}
 
 /// Normalize the user's structured-output constraint to the answer format a
 /// parser may compose into its output grammar.
@@ -27,10 +39,10 @@ use crate::{Error, Result};
 pub(crate) fn answer_format(params: &StructuredOutputsParams) -> Option<Format> {
     Some(match &params.constraint {
         StructuredOutputConstraint::Json(Value::String(schema)) => {
-            Format::json_schema(serde_json::from_str(schema).ok()?)
+            json_answer(serde_json::from_str(schema).ok()?)
         }
-        StructuredOutputConstraint::Json(schema) => Format::json_schema(schema.clone()),
-        StructuredOutputConstraint::JsonObject => Format::json_schema(json!({ "type": "object" })),
+        StructuredOutputConstraint::Json(schema) => json_answer(schema.clone()),
+        StructuredOutputConstraint::JsonObject => json_answer(json!({ "type": "object" })),
         StructuredOutputConstraint::Regex(pattern) => Format::regex(pattern),
         StructuredOutputConstraint::Choice(choices) => {
             Format::or(choices.iter().map(Format::const_string).collect())
@@ -148,15 +160,15 @@ mod tests {
         let cases = [
             (
                 StructuredOutputsParams::json(schema.clone()),
-                Format::json_schema(schema.clone()),
+                json_answer(schema.clone()),
             ),
             (
                 StructuredOutputsParams::json(Value::String(schema.to_string())),
-                Format::json_schema(schema),
+                json_answer(schema),
             ),
             (
                 StructuredOutputsParams::json_object(),
-                Format::json_schema(json!({ "type": "object" })),
+                json_answer(json!({ "type": "object" })),
             ),
             (
                 StructuredOutputsParams::regex("[a-z]+"),
@@ -221,11 +233,27 @@ mod tests {
                     },
                     ..StructuredOutputsParams::json_object()
                 },
-                Format::json_schema(json!({ "type": "object" })),
+                json_answer(json!({ "type": "object" })),
             ),
         ];
         for (params, expected) in cases {
             assert_eq!(answer_format(&params), Some(expected), "{params:?}");
+        }
+    }
+
+    #[test]
+    fn json_answers_bound_whitespace() {
+        let schema = json!({ "type": "object" });
+        let cases = [
+            StructuredOutputsParams::json(schema.clone()),
+            StructuredOutputsParams::json(Value::String(schema.to_string())),
+            StructuredOutputsParams::json_object(),
+        ];
+        for params in cases {
+            let Some(Format::JsonSchema(answer)) = answer_format(&params) else {
+                panic!("expected a JSON schema answer for {params:?}");
+            };
+            assert!(answer.max_whitespace_cnt.is_some(), "{params:?}");
         }
     }
 

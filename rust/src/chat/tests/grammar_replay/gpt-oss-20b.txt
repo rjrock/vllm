@@ -139,5 +139,5 @@ or
         tag `<|channel|>analysis<|message|>` text `<|end|>`
         `<|start|>assistant`
     or
-      tag `<|channel|>final json<|message|>` json({ answer: string }) `<|end|>` | ``
-      tag `<|channel|>final <|constrain|>json<|message|>` json({ answer: string }) `<|end|>` | ``
+      tag `<|channel|>final json<|message|>` json({ answer: string }) max_whitespace=64 `<|end|>` | ``
+      tag `<|channel|>final <|constrain|>json<|message|>` json({ answer: string }) max_whitespace=64 `<|end|>` | ``

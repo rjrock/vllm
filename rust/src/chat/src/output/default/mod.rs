@@ -152,7 +152,7 @@ mod tests {
     use vllm_tokenizer::test_utils::TestTokenizer;
     use xgrammar_structural_tag::format::Format;
 
-    use super::{DefaultChatOutputProcessor, ResolvedParsers};
+    use super::{DefaultChatOutputProcessor, ResolvedParsers, answer_format};
     use crate::event::{AssistantMessageExt as _, ChatEvent};
     use crate::output::ChatOutputProcessor;
     use crate::parser::unified::{HfTemplateError, ResponseTemplate};
@@ -487,20 +487,16 @@ mod tests {
         // the grammar holds the answer or a call.
         assert!(build(ChatToolChoice::Auto, None).is_none());
         let json = || Some(StructuredOutputsParams::json(schema.clone()));
+        let answer = answer_format(&json().unwrap()).unwrap();
         let built = build(ChatToolChoice::Auto, json()).unwrap();
         let Format::Or(branches) = built.format else {
             panic!("expected the calls or the answer, got {:?}", built.format);
         };
-        assert_eq!(
-            branches.elements.last(),
-            Some(&Format::json_schema(schema.clone()))
-        );
+        assert_eq!(branches.elements.last(), Some(&answer));
         // `none` builds no calls: the grammar is the answer alone.
         assert_eq!(
             build(ChatToolChoice::None, json()),
-            Some(BuiltOutputGrammar::final_output_only(Format::json_schema(
-                schema
-            )))
+            Some(BuiltOutputGrammar::final_output_only(answer))
         );
     }
 

@@ -1,2 +1,2 @@
 # none_schema (final_output_only)
-json({ answer: string })
+json({ answer: string }) max_whitespace=64

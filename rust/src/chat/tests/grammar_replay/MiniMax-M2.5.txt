@@ -40,7 +40,7 @@ sequence
     tokens excluding [`</think>`, `<minimax:tool_call>`]
     token `</think>`
     `\n\n`
-  json({ answer: string })
+  json({ answer: string }) max_whitespace=64
 
 # auto_schema_content, auto_schema_calls (from_token_zero)
 sequence
@@ -55,4 +55,4 @@ sequence
         tag `<invoke name="get_weather">\n` minimax_xml({ location: string }) `</invoke>\n`
         tag `<invoke name="add">\n` minimax_xml({ y: number, x: number, items: string[] }) `</invoke>\n`
       `</minimax:tool_call>`
-    json({ answer: string })
+    json({ answer: string }) max_whitespace=64

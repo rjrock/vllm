@@ -36,7 +36,7 @@ sequence
   sequence
     tokens excluding [`</think>`]
     token `</think>`
-  json({ answer: string })
+  json({ answer: string }) max_whitespace=64
 
 # auto_schema_content, auto_schema_calls (from_token_zero)
 sequence
@@ -50,4 +50,4 @@ sequence
         tag `<｜DSML｜ invoke name="get_weather">\n` deepseek_v4_1_xml({ location: string }) `</｜DSML｜ invoke>\n`
         tag `<｜DSML｜ invoke name="add">\n` deepseek_v4_1_xml({ y: number, x: number, items: string[] }) `</｜DSML｜ invoke>\n`
       `</｜DSML｜ calls>`
-    json({ answer: string })
+    json({ answer: string }) max_whitespace=64

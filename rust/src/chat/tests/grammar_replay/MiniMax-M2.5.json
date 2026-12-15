@@ -353,7 +353,7 @@
               },
               "style": "json",
               "any_order": false,
-              "max_whitespace_cnt": null,
+              "max_whitespace_cnt": 64,
               "excludes": []
             }
           ]
@@ -489,7 +489,7 @@
                   },
                   "style": "json",
                   "any_order": false,
-                  "max_whitespace_cnt": null,
+                  "max_whitespace_cnt": 64,
                   "excludes": []
                 }
               ]

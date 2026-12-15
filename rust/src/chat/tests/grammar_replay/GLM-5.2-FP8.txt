@@ -28,7 +28,7 @@ sequence
   sequence
     tokens excluding [`</think>`, `<tool_call>`]
     token `</think>`
-  json({ answer: string })
+  json({ answer: string }) max_whitespace=64
 
 # auto_schema_content, auto_schema_calls (from_token_zero)
 sequence
@@ -39,4 +39,4 @@ sequence
     triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`, `</tool_call>`, `<arg_key>`, `</arg_key>`, `<arg_value>`, `</arg_value>`] at_least_one
       tag `<tool_call>get_weather` glm_xml({ location: string }) `</tool_call>`
       tag `<tool_call>add` glm_xml({ y: number, x: number, items: string[] }) `</tool_call>`
-    json({ answer: string })
+    json({ answer: string }) max_whitespace=64

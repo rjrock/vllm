@@ -7,4 +7,4 @@ sequence
       tokens excluding [`</think>`, `<tool_call>`]
       token `</think>`
       `\n`
-  json({ answer: string })
+  json({ answer: string }) max_whitespace=64

@@ -40,7 +40,7 @@ sequence
       tokens excluding [`</think>`, `<tool_call>`]
       token `</think>`
       `\n\n`
-  json({ answer: string })
+  json({ answer: string }) max_whitespace=64
 
 # auto_schema_content, auto_schema_calls (from_token_zero)
 sequence
@@ -54,4 +54,4 @@ sequence
     triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`] at_least_one
       tag `<tool_call>\n{"name": "get_weather", "arguments": ` json({ location: string }) `}\n</tool_call>`
       tag `<tool_call>\n{"name": "add", "arguments": ` json({ y: number, x: number, items: string[] }) `}\n</tool_call>`
-    json({ answer: string })
+    json({ answer: string }) max_whitespace=64
