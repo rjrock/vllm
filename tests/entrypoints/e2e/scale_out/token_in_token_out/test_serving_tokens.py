@@ -737,9 +737,8 @@ async def test_render_then_generate_forwards_reasoning_ended(
     # the comparison covers the grammar, not just reasoning tokens.
     max_tokens = 512
     if current_platform.is_rocm():
-        # Ask for the JSON the grammar allows. On ROCm the bf16 GEMM rounding
-        # can put the greedy path on a trajectory where the model fights the
-        # grammar and emits only whitespace until the budget runs out.
+        # Without direction, the greedy path emits whitespace until the budget
+        # runs out.
         question = f"{messages[-1]['content']} Answer with a JSON object."
         messages = [*messages[:-1], {"role": "user", "content": question}]
     shown = _structured_chat_body(
