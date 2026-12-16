@@ -75,6 +75,10 @@ logger = init_logger(__name__)
 # it, so ROCm keeps a larger floor.
 KV_CACHE_MARGIN_FLOOR_BYTES = (2 if current_platform.is_rocm() else 1) << 30
 KV_CACHE_MARGIN_FRACTION = 0.75
+# Added to the margin floor when weights are transferred: the transfer group and the
+# update take memory outside torch's allocator (RCCL buffers, kernel scratch mapped on
+# first use) that warmup does not exercise. Measured on ROCm only.
+WEIGHT_TRANSFER_MARGIN_BYTES = (1 if current_platform.is_rocm() else 0) << 30
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
@@ -694,7 +698,10 @@ def measure_kv_cache_blocks(
         committed_bytes=kv_cache.physical_bytes,
         transient_peak_bytes=transient_peak,
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
+        margin_floor_bytes=KV_CACHE_MARGIN_FLOOR_BYTES,
     )
+    if vllm_config.weight_transfer_config is not None:
+        measured["margin_floor_bytes"] += WEIGHT_TRANSFER_MARGIN_BYTES
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
     utilization = vllm_config.cache_config.gpu_memory_utilization
     # Explicit values just under 1.0 are mostly habits from estimate-based
