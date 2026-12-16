@@ -15,6 +15,7 @@ from transformers import AutoTokenizer
 
 from tests.utils import RemoteOpenAIServer
 from vllm.config import ModelConfig
+from vllm.platforms import current_platform
 from vllm.v1.engine.detokenizer import check_stop_strings
 
 MODEL_NAME = "Qwen/Qwen3-0.6B"
@@ -735,10 +736,12 @@ async def test_render_then_generate_forwards_reasoning_ended(
     # Enough budget to finish reasoning and reach the constrained answer, so
     # the comparison covers the grammar, not just reasoning tokens.
     max_tokens = 512
-    # Ask for the JSON the grammar allows: left alone, a greedy model can fight
-    # the grammar and emit only whitespace until the budget runs out.
-    question = f"{messages[-1]['content']} Answer with a JSON object."
-    messages = [*messages[:-1], {"role": "user", "content": question}]
+    if current_platform.is_rocm():
+        # Ask for the JSON the grammar allows. On ROCm the bf16 GEMM rounding
+        # can put the greedy path on a trajectory where the model fights the
+        # grammar and emits only whitespace until the budget runs out.
+        question = f"{messages[-1]['content']} Answer with a JSON object."
+        messages = [*messages[:-1], {"role": "user", "content": question}]
     shown = _structured_chat_body(
         messages, max_tokens=max_tokens, return_token_ids=True
     )
