@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, VllmConfig, WeightTransferConfig
 from vllm.device_allocator.alloc_conf import expandable_segments_enabled
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
@@ -339,6 +339,7 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=None),
         kv_transfer_config=None,
+        weight_transfer_config=None,
     )
 
     num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
@@ -353,6 +354,60 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
     # 6 GiB free, of which extending to 4 blocks takes 3 and IPC keeps 1.
     left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
     assert limits == [2 * gib + left_free]
+
+
+@pytest.mark.parametrize(
+    ("weight_transfer_config", "expected_blocks"),
+    [(None, 5), (WeightTransferConfig(), 4)],
+)
+def test_weight_transfer_keeps_more_memory_free(
+    monkeypatch, weight_transfer_config, expected_blocks
+):
+    """Weight transfer takes memory outside torch's allocator that warmup does
+    not exercise, so sizing leaves WEIGHT_TRANSFER_MARGIN_BYTES more free."""
+    gib = 1 << 30
+    kv_cache = SimpleNamespace(
+        reserved_headroom_bytes=gib,
+        torch_reserve_growth_bytes=0,
+        physical_bytes=gib,
+        bytes_per_block=gib,
+        blocks_within=lambda num_bytes: num_bytes // gib,
+        physical_bytes_for=lambda num_blocks: num_blocks * gib,
+        set_torch_memory_limit=lambda limit: None,
+    )
+    accelerator = extensible_kv_cache.torch.accelerator
+    monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
+    monkeypatch.setattr(accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(accelerator, "memory_reserved", lambda *args: 0)
+    monkeypatch.setattr(
+        extensible_kv_cache.current_platform, "free_device_memory", lambda d: 6 * gib
+    )
+    monkeypatch.setattr(extensible_kv_cache, "KV_CACHE_MARGIN_FLOOR_BYTES", gib)
+    monkeypatch.setattr(extensible_kv_cache, "WEIGHT_TRANSFER_MARGIN_BYTES", gib)
+    monkeypatch.setattr(
+        extensible_kv_cache,
+        "reserve_mm_ipc_gpu_memory",
+        lambda available, *args: available,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(multimodal_config=None),
+        parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(gpu_memory_utilization=None),
+        kv_transfer_config=None,
+        weight_transfer_config=weight_transfer_config,
+    )
+
+    num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
+        kv_cache,
+        vllm_config,
+        torch.device("cpu"),
+        init_free_memory=10 * gib,
+        requested_memory=10 * gib,
+    )
+
+    # Headroom 7 GiB less a 1 GiB margin (2 GiB with weight transfer) and the
+    # 1 GiB transient peak.
+    assert num_blocks == expected_blocks
 
 
 @pytest.mark.parametrize(
@@ -401,6 +456,7 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=utilization),
         kv_transfer_config=None,
+        weight_transfer_config=None,
     )
 
     extensible_kv_cache.measure_kv_cache_blocks(
@@ -462,6 +518,7 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=None),
         kv_transfer_config=None,
+        weight_transfer_config=None,
     )
     measure = functools.partial(
         extensible_kv_cache.measure_kv_cache_blocks,
