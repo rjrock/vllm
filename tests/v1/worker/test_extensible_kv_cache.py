@@ -245,6 +245,20 @@ def test_measure_kv_cache_bytes():
     assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
 
 
+def test_measure_kv_cache_bytes_default_floor():
+    """With a small measured peak, the default margin is the platform floor:
+    ROCr maps kernel scratch outside the allocator on first use (3 GiB there)."""
+    gib = 1 << 30
+    kv_cache_bytes = measure_kv_cache_bytes(
+        init_free_memory=100 * gib,
+        free_memory=90 * gib,
+        committed_bytes=0,
+        requested_memory=100 * gib,
+        transient_peak_bytes=gib // 2,
+    )
+    assert kv_cache_bytes == (87 if current_platform.is_rocm() else 89) * gib - gib // 2
+
+
 @requires_vmm_device
 def test_sizing_step_measures_torch_reserve_growth():
     """A step whose large transient no longer fits the segment freed by the
