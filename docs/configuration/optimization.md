@@ -46,10 +46,12 @@ Set it below 1.0 only to leave memory for something vLLM doesn't measure:
 - **Weight updates**, for example in reinforcement learning. Weight transfer engines
   create their communicators and receive buffers (such as the NCCL backend's packed
   buffers or the [sharded engine](../training/weight_updates/engines/sharded.md)'s receive
-  buffers) after the KV cache is sized, and vLLM doesn't reserve memory for them.
-  During a pause that cleared the KV cache, a layer-by-layer update that is short of
-  memory for the weights borrows the cache's memory, but that check doesn't count
-  these buffers.
+  buffers) after the KV cache is sized, and vLLM doesn't reserve memory for them. On
+  ROCm it keeps 1 GiB more of the device free whenever a weight transfer is configured,
+  for what the communicators and their kernels take outside PyTorch's allocator, but not
+  for the buffers. During a pause that cleared the KV cache, a layer-by-layer update
+  that is short of memory for the weights borrows the cache's memory, but that check
+  doesn't count these buffers.
 - **KV connectors that allocate their own device buffers**, which they do after the
   KV cache is sized (for example the HF3FS connector's copy buffers).
 
